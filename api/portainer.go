@@ -1973,7 +1973,7 @@ type (
 		GetNamespaces() (map[string]K8sNamespaceInfo, error)
 		CombineNamespaceWithResourceQuota(namespace K8sNamespaceInfo, w http.ResponseWriter) *httperror.HandlerError
 		DeleteNamespace(namespaceName string) (*corev1.Namespace, error)
-		CombineNamespacesWithResourceQuotas(namespaces map[string]K8sNamespaceInfo, w http.ResponseWriter) *httperror.HandlerError
+		CombineNamespacesWithResourceQuotas(namespaces map[string]K8sNamespaceInfo, resourceQuotas *[]corev1.ResourceQuota, w http.ResponseWriter) *httperror.HandlerError
 		ConvertNamespaceMapToSlice(namespaces map[string]K8sNamespaceInfo) []K8sNamespaceInfo
 
 		// NodeLimits
@@ -2239,7 +2239,7 @@ const (
 )
 
 // List of supported features
-var SupportedFeatureFlags = []featureflags.Feature{"hsts", "csp"}
+var SupportedFeatureFlags = []featureflags.Feature{"hsts"}
 
 const (
 	_ AuthenticationMethod = iota
