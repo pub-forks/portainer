@@ -277,6 +277,13 @@ func TestDecorateContainerCreationOperation_BindMountRestrictions(t *testing.T) 
 		"HostConfig": map[string]any{"Binds": []string{`C:\Users\Public:C:\data`}},
 	}, false, true)
 
+	// relative bind sources are host paths, not volume names
+	for _, source := range []string{".", "..", "./x", "../x", "../../../../../../../../../"} {
+		f(nil, map[string]any{
+			"HostConfig": map[string]any{"Binds": []string{source + ":/host"}},
+		}, false, true)
+	}
+
 	// bind Type match is case-insensitive
 	f(nil, map[string]any{
 		"HostConfig": map[string]any{"Mounts": []map[string]any{{"Type": "BIND", "Source": "/", "Target": "/host"}}},
@@ -477,5 +484,80 @@ func TestDecorateContainerCreationOperation_CapabilitiesForbidden(t *testing.T) 
 
 		err = resp.Body.Close()
 		require.NoError(t, err, field)
+	}
+}
+
+func TestDecorateContainerCreationOperation_DeviceMappingForbidden(t *testing.T) {
+	t.Parallel()
+
+	fx := newContainerCreationFixtures(t, nil)
+	transport := fx.newTransport()
+
+	bodies := map[string]map[string]any{
+		"Devices": {
+			"HostConfig": map[string]any{"Devices": []map[string]string{{"PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda", "CgroupPermissions": "rwm"}}},
+		},
+		"DeviceCgroupRules": {
+			"HostConfig": map[string]any{"DeviceCgroupRules": []string{"b *:* rwm"}},
+		},
+	}
+
+	for field, body := range bodies {
+		resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.ErrorIs(t, err, ErrDeviceMappingForbidden, field)
+		require.NotNil(t, resp, field)
+		require.Equal(t, http.StatusForbidden, resp.StatusCode, field)
+		require.NoError(t, resp.Body.Close(), field)
+
+		resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.adminUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.NoError(t, err, field)
+		require.NotNil(t, resp, field)
+		require.NoError(t, resp.Body.Close(), field)
+	}
+}
+
+func TestDecorateContainerCreationOperation_SecurityOptForbidden(t *testing.T) {
+	t.Parallel()
+
+	fx := newContainerCreationFixtures(t, nil)
+	transport := fx.newTransport()
+
+	forbidden := map[string]map[string]any{
+		"SecurityOpt":         {"SecurityOpt": []string{"systempaths=unconfined"}},
+		"empty MaskedPaths":   {"MaskedPaths": []string{}},
+		"empty ReadonlyPaths": {"ReadonlyPaths": []string{}},
+		"custom MaskedPaths":  {"MaskedPaths": []string{"/nonexistent"}},
+		"lowercase key":       {"maskedpaths": []string{}},
+	}
+
+	for name, hostConfig := range forbidden {
+		body := map[string]any{"HostConfig": hostConfig}
+
+		resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.ErrorIs(t, err, ErrSecurityOptSettingsForbidden, name)
+		require.NotNil(t, resp, name)
+		require.Equal(t, http.StatusForbidden, resp.StatusCode, name)
+		require.NoError(t, resp.Body.Close(), name)
+
+		resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.adminUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.NoError(t, err, name)
+		require.NotNil(t, resp, name)
+		require.NoError(t, resp.Body.Close(), name)
+	}
+
+	// omitted or null lists keep the daemon defaults
+	allowed := map[string]map[string]any{
+		"omitted": {},
+		"null":    {"MaskedPaths": nil, "ReadonlyPaths": nil},
+	}
+
+	for name, hostConfig := range allowed {
+		body := map[string]any{"HostConfig": hostConfig}
+
+		resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.NoError(t, err, name)
+		require.NotNil(t, resp, name)
+		require.Equal(t, http.StatusOK, resp.StatusCode, name)
+		require.NoError(t, resp.Body.Close(), name)
 	}
 }
