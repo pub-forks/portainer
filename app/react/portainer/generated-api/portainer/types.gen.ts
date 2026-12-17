@@ -3611,6 +3611,10 @@ export type PortainerStackDeploymentInfo = {
    */
   FileVersion?: number;
   /**
+   * HelmConfig is the Helm configuration used for deploying the stack
+   */
+  HelmConfig?: PortainerHelmConfig;
+  /**
    * ReferenceName is the git reference (branch/tag) used for deploying the stack
    */
   ReferenceName?: string;
@@ -22493,6 +22497,10 @@ export type RegistryPingErrors = {
    */
   400: unknown;
   /**
+   * Permission denied
+   */
+  403: unknown;
+  /**
    * Server error
    */
   500: unknown;
@@ -24322,6 +24330,10 @@ export type TeamUpdateErrors = {
    * Team not found
    */
   404: unknown;
+  /**
+   * A team with the same name already exists
+   */
+  409: unknown;
   /**
    * Server error
    */

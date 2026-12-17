@@ -37,6 +37,7 @@ func newContainerCreationFixtures(t *testing.T, extraRoutes RoutesDefinition) *c
 
 	routes := RoutesDefinition{
 		{http.MethodPost, "/containers/create"}: map[string]any{"Id": "abc123", "Warnings": []any{}},
+		{http.MethodGet, "/networks/bridge"}:    network.Inspect{ID: "bridgeid", Name: "bridge", Driver: "bridge"},
 	}
 	maps.Copy(routes, extraRoutes)
 
@@ -76,6 +77,20 @@ func newContainerCreationFixtures(t *testing.T, extraRoutes RoutesDefinition) *c
 	require.NoError(t, err)
 
 	return f
+}
+
+func (f *containerCreationFixtures) setSecuritySettings(t *testing.T, settings portainer.EndpointSecuritySettings) {
+	t.Helper()
+
+	err := f.ds.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		return tx.Endpoint().UpdateEndpoint(f.endpointID, &portainer.Endpoint{
+			ID:               f.endpointID,
+			Name:             "test-env",
+			URL:              f.dockerSrv.URL,
+			SecuritySettings: settings,
+		})
+	})
+	require.NoError(t, err)
 }
 
 func (f *containerCreationFixtures) newTransport() *Transport {
@@ -313,8 +328,8 @@ func TestDecorateContainerCreationOperation_NetworkResourceControl(t *testing.T)
 
 	networkRoutes := func(name, id string) RoutesDefinition {
 		return RoutesDefinition{
-			{http.MethodGet, "/networks/" + name}: network.Inspect{ID: id, Name: name},
-			{http.MethodGet, "/networks/" + id}:   network.Inspect{ID: id, Name: name},
+			{http.MethodGet, "/networks/" + name}: network.Inspect{ID: id, Name: name, Driver: "bridge"},
+			{http.MethodGet, "/networks/" + id}:   network.Inspect{ID: id, Name: name, Driver: "bridge"},
 		}
 	}
 
@@ -377,6 +392,14 @@ func TestDecorateContainerCreationOperation_NetworkResourceControl(t *testing.T)
 			"EndpointsConfig": map[string]any{"bridgeid": map[string]any{}},
 		},
 	}, nil, false)
+
+	// joining a user-created network named like a built-in one is forbidden, by name and by ID
+	f(networkRoutes("nat", "natid"), map[string]any{
+		"HostConfig": map[string]any{"NetworkMode": "nat"},
+	}, nil, true)
+	f(networkRoutes("nat", "natid"), map[string]any{
+		"HostConfig": map[string]any{"NetworkMode": "natid"},
+	}, nil, true)
 
 	// joining a named network with no resource control at all is forbidden
 	f(networkRoutes("ownernet", "ownernetid"), map[string]any{
@@ -461,8 +484,7 @@ func TestDecorateContainerCreationOperation_NetworkResourceControl(t *testing.T)
 	f(ownedAndForeign, endpointsConfig("mynet", map[string]any{"networkid": "ownernetid"}), ownMynet, true)
 
 	// keys skipped by the name check are still user-defined to the daemon, so their NetworkID is authorized
-	f(ownedAndForeign, endpointsConfig("ingress", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
-	f(ownedAndForeign, endpointsConfig("nat", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
+	f(ownedAndForeign, endpointsConfig("none", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
 	f(ownedAndForeign, endpointsConfig("service:x", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
 }
 
@@ -490,29 +512,41 @@ func TestDecorateContainerCreationOperation_CapabilitiesForbidden(t *testing.T) 
 func TestDecorateContainerCreationOperation_DeviceMappingForbidden(t *testing.T) {
 	t.Parallel()
 
-	fx := newContainerCreationFixtures(t, nil)
-	transport := fx.newTransport()
-
-	bodies := map[string]map[string]any{
-		"Devices": {
-			"HostConfig": map[string]any{"Devices": []map[string]string{{"PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda", "CgroupPermissions": "rwm"}}},
-		},
-		"DeviceCgroupRules": {
-			"HostConfig": map[string]any{"DeviceCgroupRules": []string{"b *:* rwm"}},
-		},
+	cases := []struct {
+		field      string
+		hostConfig map[string]any
+	}{
+		{"Devices", map[string]any{"Devices": []map[string]string{{"PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda", "CgroupPermissions": "rwm"}}}},
+		{"DeviceCgroupRules", map[string]any{"DeviceCgroupRules": []string{"b *:* rwm"}}},
+		{"DeviceRequests", map[string]any{"DeviceRequests": []map[string]any{{"Driver": "nvidia", "Count": -1, "Capabilities": [][]string{{"gpu"}}}}}},
 	}
 
-	for field, body := range bodies {
-		resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
-		require.ErrorIs(t, err, ErrDeviceMappingForbidden, field)
-		require.NotNil(t, resp, field)
-		require.Equal(t, http.StatusForbidden, resp.StatusCode, field)
-		require.NoError(t, resp.Body.Close(), field)
+	for _, tc := range cases {
+		t.Run(tc.field, func(t *testing.T) {
+			t.Parallel()
 
-		resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.adminUser), containerObjectIdentifier, portainer.ContainerResourceControl)
-		require.NoError(t, err, field)
-		require.NotNil(t, resp, field)
-		require.NoError(t, resp.Body.Close(), field)
+			body := map[string]any{"HostConfig": tc.hostConfig}
+			fx := newContainerCreationFixtures(t, nil)
+			transport := fx.newTransport()
+
+			resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+			require.ErrorIs(t, err, ErrDeviceMappingForbidden)
+			require.NotNil(t, resp)
+			require.Equal(t, http.StatusForbidden, resp.StatusCode)
+			require.NoError(t, resp.Body.Close())
+
+			resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.adminUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+			require.NoError(t, err)
+			require.NotEqual(t, http.StatusForbidden, resp.StatusCode)
+			require.NoError(t, resp.Body.Close())
+
+			fx.setSecuritySettings(t, portainer.EndpointSecuritySettings{AllowDeviceMappingForRegularUsers: true})
+
+			resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+			require.NoError(t, err)
+			require.NotEqual(t, http.StatusForbidden, resp.StatusCode)
+			require.NoError(t, resp.Body.Close())
+		})
 	}
 }
 

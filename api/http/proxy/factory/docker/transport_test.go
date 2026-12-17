@@ -332,6 +332,8 @@ func TestTransport_proxyNetworkRequest(t *testing.T) {
 
 		require.NoError(t, tx.ResourceControl().Create(authorization.NewPrivateResourceControl("16e37c629e88694663791dc738fd37affb908d7b85ce00a20680675d10554fd4", portainer.NetworkResourceControl, std1.ID)))
 		require.NoError(t, tx.ResourceControl().Create(authorization.NewPrivateResourceControl("mycontainerid", portainer.ContainerResourceControl, std1.ID)))
+		// std1 owns a network named "prune", which must not grant access to the prune endpoint
+		require.NoError(t, tx.ResourceControl().Create(authorization.NewPrivateResourceControl("prune", portainer.NetworkResourceControl, std1.ID)))
 
 		return nil
 	}))
@@ -541,20 +543,18 @@ func TestTransport_proxyNetworkRequest(t *testing.T) {
 
 	{
 		r, err := test(http.MethodPost, "/networks/prune", std1Token)
-		require.Error(t, err)
-		require.Nil(t, r)
-		if r != nil {
-			require.NoError(t, r.Body.Close())
-		}
+		require.NoError(t, err)
+		require.NotNil(t, r)
+		require.Equal(t, http.StatusForbidden, r.StatusCode)
+		require.NoError(t, r.Body.Close())
 	}
 
 	{
 		r, err := test(http.MethodPost, "/networks/prune", std2Token)
-		require.Error(t, err)
-		require.Nil(t, r)
-		if r != nil {
-			require.NoError(t, r.Body.Close())
-		}
+		require.NoError(t, err)
+		require.NotNil(t, r)
+		require.Equal(t, http.StatusForbidden, r.StatusCode)
+		require.NoError(t, r.Body.Close())
 	}
 }
 
@@ -927,6 +927,76 @@ func TestTransport_proxyContainerRequest(t *testing.T) {
 	require.NoError(t, r.Body.Close())
 }
 
+func TestTransport_proxyCommitRequest(t *testing.T) {
+	t.Parallel()
+
+	const containerID = "1111"
+
+	admin := portainer.User{ID: 1, Username: "admin", Role: portainer.AdministratorRole}
+	std1 := portainer.User{ID: 2, Username: "std1", Role: portainer.StandardUserRole}
+	std2 := portainer.User{ID: 3, Username: "std2", Role: portainer.StandardUserRole}
+
+	_, ds := datastore.MustNewTestStore(t, true, false)
+
+	err := ds.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		require.NoError(t, tx.User().Create(&admin))
+		require.NoError(t, tx.User().Create(&std1))
+		require.NoError(t, tx.User().Create(&std2))
+		require.NoError(t, tx.Endpoint().Create(&portainer.Endpoint{
+			ID: 1, Name: "env",
+			UserAccessPolicies: portainer.UserAccessPolicies{
+				std1.ID: portainer.AccessPolicy{RoleID: 1},
+				std2.ID: portainer.AccessPolicy{RoleID: 1},
+			},
+		}))
+		require.NoError(t, tx.ResourceControl().Create(authorization.NewPrivateResourceControl(containerID, portainer.ContainerResourceControl, std1.ID)))
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	srv, version := mockDockerAPIServer(t, RoutesDefinition{
+		{http.MethodPost, "/commit"}: struct{}{},
+	})
+	defer srv.Close()
+
+	transport := &Transport{
+		endpoint:      &portainer.Endpoint{ID: 1, URL: srv.URL},
+		dataStore:     ds,
+		HTTPTransport: &http.Transport{},
+	}
+
+	f := func(query string, user portainer.User, expectedStatus int) {
+		t.Helper()
+
+		req := httptest.NewRequest(http.MethodPost, srv.URL+"/v"+version+"/commit"+query, nil)
+		req = req.WithContext(security.StoreTokenData(req, &portainer.TokenData{ID: user.ID, Username: user.Username, Role: user.Role}))
+
+		r, err := transport.ProxyDockerRequest(req)
+		require.NoError(t, err)
+		require.Equal(t, expectedStatus, r.StatusCode)
+		require.NoError(t, r.Body.Close())
+	}
+
+	// admin can commit any container
+	f("?container="+containerID, admin, http.StatusOK)
+
+	// the owner can commit the container
+	f("?container="+containerID+"&repo=img", std1, http.StatusOK)
+
+	// a user without access cannot commit the container
+	f("?container="+containerID, std2, http.StatusForbidden)
+
+	// a missing container parameter is denied
+	f("", std1, http.StatusForbidden)
+
+	// an empty container parameter is denied
+	f("?container=", std1, http.StatusForbidden)
+
+	// a repeated container parameter is denied
+	f("?container="+containerID+"&container=other", std1, http.StatusForbidden)
+}
+
 // noopReverseTunnelService absorbs the keep-alive an Edge environment sends after
 // a successful request.
 type noopReverseTunnelService struct {
@@ -1172,7 +1242,9 @@ func TestTransport_proxyBuildRequest_NetworkMode(t *testing.T) {
 		{http.MethodPost, "/build"}:              map[string]any{},
 		{http.MethodGet, "/networks/ownernet"}:   network.Inspect{ID: "ownernetid", Name: "ownernet"},
 		{http.MethodGet, "/networks/ownernetid"}: network.Inspect{ID: "ownernetid", Name: "ownernet"},
-		{http.MethodGet, "/networks/hostid"}:     network.Inspect{ID: "hostid", Name: "host"},
+		{http.MethodGet, "/networks/host"}:       network.Inspect{ID: "hostid", Name: "host", Driver: "host"},
+		{http.MethodGet, "/networks/hostid"}:     network.Inspect{ID: "hostid", Name: "host", Driver: "host"},
+		{http.MethodGet, "/networks/nat"}:        network.Inspect{ID: "natid", Name: "nat", Driver: "bridge"},
 	})
 	t.Cleanup(srv.Close)
 
@@ -1205,6 +1277,9 @@ func TestTransport_proxyBuildRequest_NetworkMode(t *testing.T) {
 
 	// referencing Docker's built-in host network by ID needs no authorization either
 	f(std, "?networkmode=hostid", "", "FROM scratch", http.StatusOK)
+
+	// building on a user-created network named like a built-in one is forbidden
+	f(std, "?networkmode=nat", "", "FROM scratch", http.StatusForbidden)
 
 	// building on a network privately owned by another user is forbidden
 	f(std, "?networkmode=ownernet", "", "FROM scratch", http.StatusForbidden)
@@ -1259,8 +1334,8 @@ func TestTransport_proxyNetworkRequest_ConnectionContainer(t *testing.T) {
 
 	routes := RoutesDefinition{}
 	for _, name := range []string{"attackernet", "victimnet", "bridge"} {
-		routes[[2]string{http.MethodGet, "/networks/" + name}] = network.Inspect{ID: name + "id", Name: name}
-		routes[[2]string{http.MethodGet, "/networks/" + name + "id"}] = network.Inspect{ID: name + "id", Name: name}
+		routes[[2]string{http.MethodGet, "/networks/" + name}] = network.Inspect{ID: name + "id", Name: name, Driver: "bridge"}
+		routes[[2]string{http.MethodGet, "/networks/" + name + "id"}] = network.Inspect{ID: name + "id", Name: name, Driver: "bridge"}
 		routes[[2]string{http.MethodPost, "/networks/" + name + "/connect"}] = struct{}{}
 		routes[[2]string{http.MethodPost, "/networks/" + name + "/disconnect"}] = struct{}{}
 	}
